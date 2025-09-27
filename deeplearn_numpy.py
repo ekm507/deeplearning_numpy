@@ -604,6 +604,171 @@ class AvgPool2D(Layer):
                 dx_padded[:, :, h0:h0+self.kH, w0:w0+self.kW] += dy[:, :, i, j][:, :, None, None] * scale
         return dx_padded[:, :, pt:pt+H, pl:pl+W]
 
+@register_layer("Reshape")
+class Reshape(Layer):
+    def __init__(self, target_shape: Tuple[int, ...]):
+        super().__init__()
+        self.target_shape = tuple(target_shape)
+        self.input_shape = None
+
+    def build(self, input_shape, **kwargs):
+        self.input_shape = input_shape[1:]
+        return (input_shape[0],) + self.target_shape
+
+    def forward(self, x):
+        self._cache["in_shape"] = x.shape
+        return x.reshape((x.shape[0],) + self.target_shape)
+
+    def backward(self, dy):
+        return dy.reshape(self._cache["in_shape"])
+
+@register_layer("UpSample2D")
+class UpSample2D(Layer):
+    def __init__(self, scale: int = 2):
+        super().__init__()
+        self.scale = scale
+
+    def build(self, input_shape, **kwargs):
+        N, C, H, W = input_shape
+        return (N, C, H * self.scale, W * self.scale)
+
+    def forward(self, x):
+        self._cache["in_shape"] = x.shape
+        return np.repeat(np.repeat(x, self.scale, axis=2), self.scale, axis=3)
+
+    def backward(self, dy):
+        scale = self.scale
+        return dy.reshape(
+            dy.shape[0], dy.shape[1],
+            dy.shape[2]//scale, scale,
+            dy.shape[3]//scale, scale
+        ).mean(axis=(3,5))
+
+@register_layer("LayerNorm")
+class LayerNorm(Layer):
+    def __init__(self, eps: float = 1e-5, affine: bool = True):
+        super().__init__()
+        self.eps = eps
+        self.affine = affine
+
+    def build(self, input_shape, **kwargs):
+        self.normalized_shape = input_shape[1:]
+        if self.affine:
+            self.gamma = Parameter(np.ones(self.normalized_shape, dtype=DEFAULT_DTYPE), "gamma")
+            self.beta = Parameter(np.zeros(self.normalized_shape, dtype=DEFAULT_DTYPE), "beta")
+            self._params += [self.gamma, self.beta]
+        return input_shape
+
+    def forward(self, x):
+        mean = np.mean(x, axis=1, keepdims=True)
+        var = np.var(x, axis=1, keepdims=True)
+        self._cache["x_centered"] = x - mean
+        self._cache["inv_std"] = 1.0 / np.sqrt(var + self.eps)
+        x_hat = self._cache["x_centered"] * self._cache["inv_std"]
+        if self.affine:
+            return x_hat * self.gamma.data + self.beta.data
+        return x_hat
+
+    def backward(self, dy):
+        x_centered = self._cache["x_centered"]
+        inv_std = self._cache["inv_std"]
+        N = np.prod(self.normalized_shape)
+        if self.affine:
+            self.gamma.grad += np.sum(dy * x_centered * inv_std, axis=0)
+            self.beta.grad += np.sum(dy, axis=0)
+            d_xhat = dy * self.gamma.data
+        else:
+            d_xhat = dy
+        dx = (1./N) * inv_std * (
+            N*d_xhat - np.sum(d_xhat, axis=1, keepdims=True)
+            - x_centered * (inv_std**2) * np.sum(d_xhat * x_centered, axis=1, keepdims=True)
+        )
+        return dx
+
+@register_layer("GlobalAvgPool2D")
+class GlobalAvgPool2D(Layer):
+    def build(self, input_shape, **kwargs):
+        N, C, H, W = input_shape
+        return (N, C)
+
+    def forward(self, x):
+        self._cache["in_shape"] = x.shape
+        return np.mean(x, axis=(2,3))
+
+    def backward(self, dy):
+        N, C, H, W = self._cache["in_shape"]
+        return dy[:, :, None, None] * np.ones((N, C, H, W), dtype=DEFAULT_DTYPE) / (H * W)
+
+@register_layer("ConvTranspose2D")
+class ConvTranspose2D(Layer):
+    def __init__(self, filters: int, kernel_size: int | Tuple[int,int],
+                 stride: int | Tuple[int,int] = 1, padding: str | int | Tuple[int,int] = "valid",
+                 use_bias: bool = True, kernel_initializer: str = "he_normal",
+                 bias_initializer: str = "zeros", seed: Optional[int] = None):
+        super().__init__()
+        self.filters = filters
+        if isinstance(kernel_size, int):
+            self.kH = self.kW = kernel_size
+        else:
+            self.kH, self.kW = kernel_size
+        if isinstance(stride, int):
+            self.sH = self.sW = stride
+        else:
+            self.sH, self.sW = stride
+        self.padding = padding
+        self.use_bias = use_bias
+        self.kernel_initializer = kernel_initializer
+        self.bias_initializer = bias_initializer
+        self.seed = seed
+
+    def build(self, input_shape, **kwargs):
+        N, C, H, W = input_shape
+        Wshape = (C, self.filters, self.kH, self.kW)  # note: swapped in/out channels
+        W = get_initializer(self.kernel_initializer)(Wshape, seed=self.seed)
+        self.W = Parameter(W, name="kernel")
+        self._params.append(self.W)
+        if self.use_bias:
+            b = get_initializer(self.bias_initializer)((self.filters,), seed=self.seed)
+            self.b = Parameter(b, name="bias")
+            self._params.append(self.b)
+        else:
+            self.b = None
+        out_h = (H - 1) * self.sH + self.kH
+        out_w = (W - 1) * self.sW + self.kW
+        return (N, self.filters, out_h, out_w)
+
+    def forward(self, x):
+        self._cache["x"] = x
+        N, C, H, W = x.shape
+        out_h = (H - 1) * self.sH + self.kH
+        out_w = (W - 1) * self.sW + self.kW
+        out = np.zeros((N, self.filters, out_h, out_w), dtype=DEFAULT_DTYPE)
+        for n in range(N):
+            for c in range(C):
+                for f in range(self.filters):
+                    out[n, f] += np.kron(x[n, c], np.ones((self.sH, self.sW))) * self.W.data[c, f]
+        if self.b is not None:
+            out += self.b.data[None, :, None, None]
+        return out
+
+    def backward(self, dy):
+        x = self._cache["x"]
+        N, C, H, W = x.shape
+        dW = np.zeros_like(self.W.data)
+        dx = np.zeros_like(x)
+        for n in range(N):
+            for c in range(C):
+                for f in range(self.filters):
+                    dW[c, f] += np.sum(
+                        np.kron(x[n, c], np.ones((self.sH, self.sW))) * dy[n, f]
+                    )
+                    dx[n, c] += np.convolve(dy[n, f], self.W.data[c, f], mode="valid")
+        self.W.grad += dW
+        if self.b is not None:
+            self.b.grad += np.sum(dy, axis=(0,2,3))
+        return dx
+
+
 @register_layer("Flatten")
 class Flatten(Layer):
     def build(self, input_shape, **kwargs):
