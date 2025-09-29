@@ -1054,6 +1054,129 @@ class Adam(Optimizer):
             self._m[pid] = m
             self._v[pid] = v
 
+@register_optimizer("RMSProp")
+class RMSProp(Optimizer):
+    def __init__(self, lr: float = 1e-3, beta: float = 0.9, eps: float = 1e-8, weight_decay: float = 0.0):
+        self.lr = lr
+        self.beta = beta
+        self.eps = eps
+        self.weight_decay = weight_decay
+        self._avg_sq: Dict[int, np.ndarray] = {}
+
+    def step(self, params: Iterable[Parameter]):
+        for p in params:
+            g = p.grad
+            if self.weight_decay != 0.0:
+                g = g + self.weight_decay * p.data
+            pid = id(p)
+            v = self._avg_sq.get(pid, np.zeros_like(g))
+            v = self.beta * v + (1 - self.beta) * (g * g)
+            self._avg_sq[pid] = v
+            p.data -= self.lr * g / (np.sqrt(v) + self.eps)
+
+@register_optimizer("Adagrad")
+class Adagrad(Optimizer):
+    def __init__(self, lr: float = 1e-2, eps: float = 1e-8, weight_decay: float = 0.0):
+        self.lr = lr
+        self.eps = eps
+        self.weight_decay = weight_decay
+        self._G: Dict[int, np.ndarray] = {}
+
+    def step(self, params: Iterable[Parameter]):
+        for p in params:
+            g = p.grad
+            if self.weight_decay != 0.0:
+                g = g + self.weight_decay * p.data
+            pid = id(p)
+            G = self._G.get(pid, np.zeros_like(g))
+            G += g * g
+            self._G[pid] = G
+            p.data -= self.lr * g / (np.sqrt(G) + self.eps)
+
+@register_optimizer("Adadelta")
+class Adadelta(Optimizer):
+    def __init__(self, lr: float = 1.0, rho: float = 0.95, eps: float = 1e-6, weight_decay: float = 0.0):
+        self.lr = lr
+        self.rho = rho
+        self.eps = eps
+        self.weight_decay = weight_decay
+        self._Eg: Dict[int, np.ndarray] = {}
+        self._Edx: Dict[int, np.ndarray] = {}
+
+    def step(self, params: Iterable[Parameter]):
+        for p in params:
+            g = p.grad
+            if self.weight_decay != 0.0:
+                g = g + self.weight_decay * p.data
+            pid = id(p)
+            Eg = self._Eg.get(pid, np.zeros_like(g))
+            Edx = self._Edx.get(pid, np.zeros_like(g))
+            Eg = self.rho * Eg + (1 - self.rho) * (g * g)
+            dx = -np.sqrt((Edx + self.eps) / (Eg + self.eps)) * g
+            Edx = self.rho * Edx + (1 - self.rho) * (dx * dx)
+            self._Eg[pid] = Eg
+            self._Edx[pid] = Edx
+            p.data += self.lr * dx
+
+@register_optimizer("Nadam")
+class Nadam(Optimizer):
+    def __init__(self, lr: float = 1e-3, beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8, weight_decay: float = 0.0):
+        self.lr = lr
+        self.beta1 = beta1
+        self.beta2 = beta2
+        self.eps = eps
+        self.weight_decay = weight_decay
+        self._m: Dict[int, np.ndarray] = {}
+        self._v: Dict[int, np.ndarray] = {}
+        self._t = 0
+
+    def step(self, params: Iterable[Parameter]):
+        self._t += 1
+        for p in params:
+            g = p.grad
+            if self.weight_decay != 0.0:
+                g = g + self.weight_decay * p.data
+            pid = id(p)
+            m = self._m.get(pid, np.zeros_like(g))
+            v = self._v.get(pid, np.zeros_like(g))
+            m = self.beta1 * m + (1 - self.beta1) * g
+            v = self.beta2 * v + (1 - self.beta2) * (g * g)
+            m_hat = m / (1 - self.beta1 ** self._t)
+            v_hat = v / (1 - self.beta2 ** self._t)
+            m_nesterov = (self.beta1 * m_hat) + ((1 - self.beta1) * g / (1 - self.beta1 ** self._t))
+            p.data -= self.lr * m_nesterov / (np.sqrt(v_hat) + self.eps)
+            self._m[pid] = m
+            self._v[pid] = v
+
+@register_optimizer("Adamax")
+class Adamax(Optimizer):
+    def __init__(self, lr: float = 2e-3, beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8, weight_decay: float = 0.0):
+        self.lr = lr
+        self.beta1 = beta1
+        self.beta2 = beta2
+        self.eps = eps
+        self.weight_decay = weight_decay
+        self._m: Dict[int, np.ndarray] = {}
+        self._u: Dict[int, np.ndarray] = {}
+        self._t = 0
+
+    def step(self, params: Iterable[Parameter]):
+        self._t += 1
+        for p in params:
+            g = p.grad
+            if self.weight_decay != 0.0:
+                g = g + self.weight_decay * p.data
+            pid = id(p)
+            m = self._m.get(pid, np.zeros_like(g))
+            u = self._u.get(pid, np.zeros_like(g))
+            m = self.beta1 * m + (1 - self.beta1) * g
+            u = np.maximum(self.beta2 * u, np.abs(g))
+            m_hat = m / (1 - self.beta1 ** self._t)
+            p.data -= (self.lr / (u + self.eps)) * m_hat
+            self._m[pid] = m
+            self._u[pid] = u
+
+
 # ------------------------------------------------------------
 # Model
 # ------------------------------------------------------------
